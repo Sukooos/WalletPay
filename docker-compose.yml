@@ -1,0 +1,113 @@
+# WalletPay — Docker Compose (development)
+# Usage: docker compose up --build
+
+services:
+  # ── PostgreSQL ──────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: walletpay
+      POSTGRES_PASSWORD: walletpay
+      POSTGRES_DB: walletpay
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U walletpay"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ── Redis ───────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ── Migrate (runs once, then exits) ─────────────────────────
+  migrate:
+    image: migrate/migrate:v4.17.0
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./migrations:/migrations
+    command:
+      [
+        "-path", "/migrations",
+        "-database", "postgres://walletpay:walletpay@postgres:5432/walletpay?sslmode=disable",
+        "up"
+      ]
+
+  # ── API ─────────────────────────────────────────────────────
+  api:
+    build: .
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      API_PORT: 8080
+      APP_ENV: development
+      DATABASE_URL: postgres://walletpay:walletpay@postgres:5432/walletpay?sslmode=disable
+      REDIS_ADDR: redis:6379
+      CHAIN_PROVIDER: mock
+      MOCK_PROVIDER_ADDR: http://mock-chain:8090
+      WEBHOOK_SIGNING_SECRET: dev-signing-secret-change-me
+      WEBHOOK_MAX_RETRIES: 8
+      WEBHOOK_TIMEOUT_SEC: 10
+      WORKER_CONCURRENCY: 5
+      LOG_LEVEL: debug
+    entrypoint: ["api"]
+
+  # ── Worker ──────────────────────────────────────────────────
+  worker:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      APP_ENV: development
+      DATABASE_URL: postgres://walletpay:walletpay@postgres:5432/walletpay?sslmode=disable
+      REDIS_ADDR: redis:6379
+      CHAIN_PROVIDER: mock
+      MOCK_PROVIDER_ADDR: http://mock-chain:8090
+      WEBHOOK_SIGNING_SECRET: dev-signing-secret-change-me
+      WEBHOOK_MAX_RETRIES: 8
+      WEBHOOK_TIMEOUT_SEC: 10
+      WORKER_CONCURRENCY: 5
+      LOG_LEVEL: debug
+    entrypoint: ["worker"]
+
+  # ── Mock Chain Provider (dev only) ──────────────────────────
+  mock-chain:
+    build: .
+    ports:
+      - "8090:8090"
+    environment:
+      APP_ENV: development
+      DATABASE_URL: postgres://walletpay:walletpay@postgres:5432/walletpay?sslmode=disable
+      REDIS_ADDR: redis:6379
+      WEBHOOK_SIGNING_SECRET: dev-signing-secret-change-me
+    entrypoint: ["api"]
+    # Note: In production the mock chain would be a separate service.
+    # For MVP, it shares the same binary. The mock routes are only
+    # registered when CHAIN_PROVIDER=mock.
+
+volumes:
+  pg_data:

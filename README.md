@@ -32,6 +32,67 @@ WalletPay gives you a clean API that feels like a payment gateway, not a blockch
 
 ---
 
+## Business Wallet vs Crypto VA (How the Dashboard Stays Simple)
+
+From the **merchant's perspective**, each network has a single **business wallet** displayed in the dashboard — one address for USDT-TRON, one for ETH, etc. This is how the merchant thinks about their money.
+
+Under the hood, WalletPay manages an **address pool** per merchant per network. When a customer creates a charge, WalletPay assigns a **unique deposit address** (Crypto VA) from that pool so every invoice has its own address for clean reconciliation.
+
+| Layer | What the merchant sees | What WalletPay does |
+|-------|----------------------|--------------------|
+| Dashboard | "My USDT-TRON wallet" | Manages a pool of N addresses for that network |
+| Per invoice | Payment link / QR | Reserves one unique address from the pool |
+| Reconciliation | "Invoice #123 — Paid" | Matches incoming tx → address → charge |
+
+> **V2 enhancement:** Replace static address pools with **xpub/HD derivation** so addresses are generated on-the-fly — no manual pool management needed.
+
+---
+
+## Integration (Xendit-style API)
+
+WalletPay follows the same pattern as conventional payment gateways (Xendit, Stripe, Midtrans), but the settlement rail is on-chain crypto instead of bank transfers.
+
+**Typical e-commerce flow:**
+
+```
+┌──────────┐    POST /v1/charges     ┌───────────┐
+│ Merchant │ ──────────────────────► │ WalletPay │
+│  Server  │ ◄────────────────────── │    API    │
+└──────────┘   { address, amount }   └─────┬─────┘
+      │                                    │
+      ▼                                    │ reserve address
+┌──────────┐                               │ from pool
+│ Customer │   sends crypto to address     │
+│ (wallet) │ ─────────────────────────────► │
+└──────────┘                               │
+                                     ┌─────▼─────┐
+                                     │  Watcher   │ polls / detects tx
+                                     │  Worker    │
+                                     └─────┬─────┘
+                                           │
+                                     outbox event
+                                           │
+                                     ┌─────▼─────┐
+                                     │  Webhook   │ POST → merchant
+                                     │ Dispatcher │ (signed, with retries)
+                                     └───────────┘
+```
+
+**Step by step:**
+
+1. Merchant server calls `POST /v1/charges` with amount, currency, and network.
+2. WalletPay reserves a unique deposit address and returns it with an expiry time.
+3. Merchant shows the address (or QR code) to the customer on the checkout page.
+4. Customer sends crypto from their wallet to that address.
+5. **Watcher Worker** detects the incoming transaction on-chain (or via mock provider).
+6. WalletPay updates charge status (`DETECTED` → `CONFIRMED` → `PAID`) and writes to the **transactional outbox**.
+7. **Webhook Dispatcher** sends a signed `charge.paid` event to the merchant's callback URL.
+8. Merchant verifies the HMAC signature and marks the order as paid.
+
+> Idempotency, tx deduplication, and outbox guarantee that **no payment is missed and no webhook is sent twice**, even if workers restart.
+
+---
+
 ## Features (MVP)
 
 ### Payments
@@ -337,14 +398,63 @@ Options:
 
 ---
 
-## Tech Stack (suggested)
+## Tech Stack
 
-- **API**: FastAPI (Python) or Go (Echo/Fiber)
-- **DB**: PostgreSQL
-- **Queue**: Redis
-- **Workers**: Python/Go
-- **CI/CD**: GitHub Actions
-- **Observability** (optional): Prometheus + Grafana, Sentry
+**Decision: Go** — chosen for its strong signal in Web3/backend roles, single-binary deploys, first-class concurrency, and clean readable code that works well in a portfolio.
+
+| Layer | Choice | Why |
+|-------|--------|-----|
+| **API framework** | [`chi`](https://github.com/go-chi/chi) | Lightweight, idiomatic, stdlib-compatible router |
+| **Database** | PostgreSQL 16 + [`pgx`](https://github.com/jackc/pgx) | Native Go driver, high performance, no ORM overhead |
+| **Migrations** | [`golang-migrate`](https://github.com/golang-migrate/migrate) | SQL-file based, Docker-friendly, well-maintained |
+| **Task queue / workers** | [`asynq`](https://github.com/hibiken/asynq) (Redis-backed) | Reliable queue with retries, cron, and dashboard — handles watcher polling + webhook dispatch |
+| **Cache / locks** | Redis 7 | Idempotency locks, distributed locks for address reservation, retry scheduling |
+| **Config** | [`envconfig`](https://github.com/kelseyhightower/envconfig) | 12-factor env-based config, zero magic |
+| **Containerization** | Docker + Docker Compose | Entire stack runs with `docker compose up` — no external dependencies |
+| **CI/CD** | GitHub Actions | Lint (`golangci-lint`) → Test → Build → Docker image |
+
+**Why Go over Python/Node for this project:**
+- Go is the dominant language in blockchain infrastructure (most chain nodes, indexers, and payment backends are Go).
+- Single binary = trivial Docker image (`FROM scratch` or `distroless`).
+- Goroutines make the watcher + dispatcher workers clean without async/await complexity.
+- Strong type system catches payment-amount bugs at compile time (`decimal` via `shopspring/decimal`).
+- Recruiter/client recognition for "Go + Postgres + Redis" in Web3 backend roles is very high.
+
+## Repo Structure
+
+```
+walletpay/
+├── cmd/
+│   ├── api/              # API server entrypoint
+│   │   └── main.go
+│   └── worker/           # Watcher + webhook dispatcher entrypoint
+│       └── main.go
+├── internal/
+│   ├── config/           # Env-based configuration
+│   ├── domain/           # Core types: Charge, Address, Transaction, Event
+│   ├── handler/          # HTTP handlers (chi routes)
+│   ├── middleware/       # Auth, idempotency, rate-limit, logging
+│   ├── repository/       # Postgres queries (pgx)
+│   ├── service/          # Business logic (charge creation, address reservation)
+│   ├── watcher/          # Chain watcher (mock provider + interface for real chains)
+│   ├── webhook/          # Outbox reader, dispatcher, HMAC signer, retry logic
+│   └── mock/             # Mock chain provider (HTTP server for /dev/simulate_tx)
+├── migrations/           # SQL migration files (golang-migrate)
+├── scripts/
+│   └── seed_dev.sh       # Dev seed: merchant + API key + address pool
+├── docker-compose.yml
+├── Dockerfile
+├── .env.example
+├── .github/
+│   └── workflows/
+│       └── ci.yml        # Lint → Test → Build
+├── go.mod
+├── go.sum
+├── Makefile              # Common commands: migrate, seed, test, lint
+└── README.md
+```
+
+---
 
 ## Roadmap
 
@@ -357,6 +467,7 @@ Options:
 
 ### V2
 - [ ] Testnet integration (TRON / ETH / BTC)
+- [ ] xpub / HD derivation for automatic address generation
 - [ ] Price feed for fiat quotes (USD/IDR)
 - [ ] Multi-network USDT (TRC20 + ERC20)
 - [ ] Admin dashboard UI
@@ -370,8 +481,8 @@ Options:
 
 ## License
 
-MIT (or your choice)
+MIT
 
 ## Contact
 
-If you want to use this as a template for a production-grade system (idempotency, outbox, ledger, monitoring), open an issue or reach out.
+If you want to use this as a template for a production-grade crypto payment system — or need help building one with idempotency, transactional outbox, webhook retries, and chain monitoring — open an issue or reach out.
